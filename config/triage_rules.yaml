@@ -1,0 +1,19 @@
+# Rule-based triage. Rules are checked in order; the first match wins.
+# Only predictions marked trusted by the reliability engine may create work orders.
+rules:
+  - severity: P1
+    when: {rul_max: 20}
+    action: "Ground engine; schedule immediate inspection"
+  - severity: P2
+    when: {rul_max: 50, persistent_anomaly: true}
+    action: "Schedule borescope inspection within 5 cycles"
+  - severity: P3
+    when: {rul_max: 100}
+    action: "Add to next planned maintenance window"
+  - severity: P3
+    when: {persistent_anomaly: true}
+    action: "Review sensor trends; monitor closely"
+
+severity_rank: {P1: 1, P2: 2, P3: 3}
+one_open_order_per_engine: true
+escalate_on_higher_severity: true

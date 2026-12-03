@@ -1,0 +1,100 @@
+# Central settings for the TRUST-RUL pipeline. Paths are relative to the project root.
+seed: 42
+
+paths:
+  raw_dir: data/raw
+  incoming_dir: data/incoming
+  holdout_dir: data/holdout_fd003      # FD003: same conditions, extra fault mode -> drift/retrain demo
+  artifacts_dir: artifacts
+  db_path: artifacts/trust_rul.db
+  mlflow_uri: sqlite:///artifacts/mlflow.db   # a DB backend is needed for the model registry
+
+dataset:
+  subset: FD001
+  expected_units:
+    train: 100
+    test: 100
+
+ingest:
+  # Training/test files must be complete. Incoming live files may have gaps in
+  # sensor columns (forward-filled in preprocess), but only up to this fraction.
+  max_nan_frac_incoming: 0.10
+
+preprocess:
+  # Near-zero-variance rule, fitted on training engines only:
+  # drop any setting/sensor column with <= max_unique distinct values.
+  # On FD001 this removes s1, s5, s6, s10, s16, s18, s19 and setting_3.
+  max_unique: 2
+  # settings 1-2 are operating-condition noise on FD001 (std ~0.002), not degradation.
+  use_settings: false
+  smooth_window: 5                 # causal rolling median
+  feature_windows: [5, 10, 30]     # rolling mean / std / slope over past cycles only
+
+target:
+  rul_cap: 125
+
+split:
+  calibration_fraction: 0.2        # held out by engine ID, never by row (FD001: 20 of 100)
+
+anomaly:
+  baseline_cycles: 30              # first cycles of each engine are treated as healthy
+  threshold_quantile: 0.99         # of healthy Mahalanobis scores
+  smooth_window: 5
+  persist_k: 3                     # anomaly is persistent if k of the last n cycles exceed threshold
+  persist_n: 5
+
+conformal:
+  alpha: 0.10                      # 90% intervals
+  # Adaptive (normalized) split conformal: interval = pred +/- q * sigma(x).
+  # sigma(x) is a LightGBM model of |residual|, fit on out-of-fold residuals of the
+  # training engines; q is calibrated on the held-out calibration engines.
+  sigma_folds: 5
+  sigma_floor: 2.0                 # cycles; keeps intervals from collapsing to zero width
+  # The point model predicts RUL capped at 125, but the interval is calibrated to cover the
+  # ACTUAL remaining life, clipped at interval_cap. Without this, short-history engines get
+  # tight intervals around 125 (in training data early cycles are almost always "125"),
+  # and FD001 test coverage drops to ~80%.
+  interval_cap: 150
+
+mlflow:
+  experiment: trust_rul_fd001
+  model_name: trust_rul_fd001
+  production_alias: production
+
+reliability:
+  # A prediction is trusted only if ALL checks pass; otherwise it goes to human review
+  # with the failed checks recorded as the reason.
+  # Width rule (relative): interval_width <= max(width_abs_min, width_rel * predicted RUL).
+  # Near failure the allowed width shrinks to width_abs_min; early in life it scales with RUL.
+  width_rel: 0.6
+  width_abs_min: 20
+  min_history_cycles: 5            # engine must have at least this many cycles observed
+  max_nan_frac: 0.10               # share of missing raw sensor values over the last nan_window cycles
+  nan_window: 10
+  max_abs_z: 6.0                   # any smoothed sensor beyond +/- 6 training std devs = out of range
+
+replay:
+  delay_seconds: 0.2
+
+monitor:
+  # Drift = incoming sensor behaviour differs from the training engines'.
+  # Raw sensor levels can't be compared directly: they shift with engine age, so a fleet of
+  # young engines would always look "drifted". Instead we compare each sensor's deviation from
+  # its engine's own healthy baseline, within the same age band (cycle bins), then take the
+  # median PSI / KS over sensors.
+  age_bins: [0, 50, 100, 150, 200, 10000]
+  min_rows_per_bin: 200
+  min_engines: 10
+  window_rows: 20000               # most recent readings considered (full histories of their engines)
+  psi_bins: 10
+  psi_warn: 0.10
+  psi_stale: 0.25                  # stale if median PSI > psi_stale AND median KS > ks_stale
+  ks_stale: 0.15
+
+retrain:
+  new_data_dir: data/holdout_fd003 # run-to-failure engines with the new (fan) fault mode
+  new_data_subset: FD003
+  unit_offset: 1000                # FD003 unit 5 -> 1005, so IDs never collide with FD001
+  validation: [FD001, FD003]       # last cycle of each test engine, scored for both models
+  max_regression_rmse: 1.0         # challenger may not be worse than Production by more than this on any subset
+  min_coverage: 0.85               # challenger interval coverage on validation
